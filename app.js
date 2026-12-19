@@ -699,7 +699,7 @@ function openUpload() {
   );
 }
 let pendingImport;
-async function parseFile(file) {
+async function parseFile(file, resume = null) {
   if (!file) return;
   if (file.size > 100 * 1024 * 1024) {
     toast("Choose a file smaller than 100 MB.");
@@ -717,7 +717,8 @@ async function parseFile(file) {
         reject(new Error("Workbook parser failed. Check the report format."));
       worker.postMessage({ bytes }, [bytes]);
     });
-    pendingImport = { ...result, file };
+    if (resume && result.hash !== resume.sha256) throw new Error("Saved file does not match this import.");
+    pendingImport = { ...result, file, archived: !!resume };
     if (!$("#importReview")) return;
     $("#importReview").innerHTML =
       `<h3>Ready for review</h3><p>${n(result.sourceRows)} source lines → ${n(result.rows.length)} distinct shipments · ${n(new Set(result.rows.map((r) => r.order_id).filter(Boolean)).size)} unique orders<br>${n(result.errors.length)} unmapped rows retained in the original archive</p><p class="note">${n(result.rows.filter((r) => r.details?.awb_issue).length)} orders have scientific-notation AWBs. These remain separate by order ID. Re-export their original tracking numbers as text to restore AWB tracking.</p><div class="upload-review">${e(result.sheets.map((s) => `${s.name}: ${s.rows} rows · ${s.recognized ? "mapped" : "archive only; no recognized header"}`).join("\n"))}${result.errors.length ? "\n\n" + e(result.errors.slice(0, 20).join("\n")) : ""}</div><p class="note">Check the mapped sample before confirming. Unknown dates remain empty; missing values are never inferred. Primary users can import valid rows while preserving unmapped source rows in the original.</p><div class="table-wrap"><table><thead><tr><th>AWB</th><th>Merchant order</th><th>Carrier</th><th>Status</th><th>Order date</th></tr></thead><tbody>${result.rows
@@ -745,7 +746,9 @@ async function commitImport(button, resumeBatch = null) {
   }
   button.disabled = true;
   const item = pendingImport;
+  let step = "Checking import";
   try {
+    if (!item.rows.length) throw new Error("No valid shipments found");
     let batch = resumeBatch;
     const path = `${state.user.id}/${item.hash}.gz`;
     if (!batch) {
@@ -755,10 +758,14 @@ async function commitImport(button, resumeBatch = null) {
         .eq("sha256", item.hash)
         .maybeSingle();
       if (readError) throw readError;
-      if (
-        existing?.status === "completed" ||
-        (existing?.report?.mapping_version !== 2 && existing)
-      ) {
+      if (existing?.status === "completed") {
+        $("#importProgress").textContent = "This file has already been imported.";
+        return;
+      }
+      if (existing && existing.owner_id !== state.user.id)
+        throw new Error("Only the original uploader can resume this file");
+      if (existing && (existing.report?.mapping_version !== 2 ||
+          existing.expected_shipments !== item.rows.length)) {
         await rpc("next_reprocess", {
           p_import: existing.id,
           p_expected: item.rows.length,
@@ -772,10 +779,6 @@ async function commitImport(button, resumeBatch = null) {
         });
         existing.status = "staging";
       }
-      if (existing && existing.owner_id !== state.user.id)
-        throw new Error(
-          "Another primary user started this file. Ask them to resume the import.",
-        );
       batch = existing;
       if (!batch) {
         const { data, error } = await state.client
@@ -806,8 +809,9 @@ async function commitImport(button, resumeBatch = null) {
     const progress = (message) => {
       if ($("#importProgress")) $("#importProgress").textContent = message;
     };
+    step = "Saving original";
     progress("Saving compressed original…");
-    const { error: storageError } = await state.client.storage
+    const { error: storageError } = item.archived ? {} : await state.client.storage
       .from("shiprocket-sources")
       .upload(
         batch.object_path,
@@ -820,17 +824,22 @@ async function commitImport(button, resumeBatch = null) {
       !/already exists|duplicate/i.test(storageError.message)
     )
       throw storageError;
-    // Two bounded in-flight chunks: small requests, retry-safe staging, less round-trip latency.
-    for (let i = 0; i < item.rows.length; i += 600) {
-      await Promise.all(
-        [item.rows.slice(i, i + 300), item.rows.slice(i + 300, i + 600)]
-          .filter((c) => c.length)
-          .map((p_rows) => rpc("next_stage", { p_import: batch.id, p_rows })),
-      );
-      progress(
-        `Staged ${n(Math.min(i + 600, item.rows.length))} / ${n(item.rows.length)} shipments`,
-      );
+    item.archived = true;
+    // next_stage locks the import record. Send one chunk at a time.
+    for (let i = 0, size = 100; i < item.rows.length;) {
+      step = `Saving rows from ${i + 1}`;
+      const p_rows = item.rows.slice(i, i + size);
+      try {
+        await rpc("next_stage", { p_import: batch.id, p_rows });
+      } catch (error) {
+        if (size <= 10 || !/57014|timeout|413|too large/i.test(error.code + " " + error.message)) throw error;
+        size = Math.floor(size / 2);
+        continue;
+      }
+      i += p_rows.length;
+      progress(`Staged ${n(i)} / ${n(item.rows.length)} shipments`);
     }
+    step = "Finalizing shipments";
     progress("Finalizing atomically…");
     await rpc("next_finalize", { p_import: batch.id });
     pendingImport = null;
@@ -842,9 +851,9 @@ async function commitImport(button, resumeBatch = null) {
     resetPage();
     await render();
   } catch (err) {
-    toast(
-      `Import incomplete: ${err.message}. Re-select the same file to resume safely.`,
-    );
+    const message = `${step} failed (${err.code || "upload"}). ${err.message}`;
+    if ($("#importProgress")) $("#importProgress").textContent = message;
+    else toast(message);
   } finally {
     button.disabled = false;
   }
@@ -1278,11 +1287,17 @@ document.addEventListener("click", async (ev) => {
       b.disabled = false;
     }
     if (b.dataset.resume) {
+      const batch = state.imports.find(i => i.id === b.dataset.resume);
       $("#dialog").close();
       openUpload();
-      toast(
-        "Re-select the same original file. Its checksum resumes the staged import.",
-      );
+      const review = $("#importReview");
+      review.textContent = "Loading saved original…";
+      try {
+        const blob = await sourceFile(batch);
+        if (review.isConnected) await parseFile(new File([blob], batch.filename), batch);
+      } catch {
+        review.textContent = "Could not retrieve the saved original. Select the same file to resume.";
+      }
     }
     if (b.dataset.ask) await ask(b.dataset.ask);
     if (b.dataset.view) {
